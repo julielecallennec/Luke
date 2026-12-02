@@ -282,15 +282,15 @@ Conformément aux exigences de la **Partie II (Scaleup)**, l'infrastructure Mong
 * **Targeted Queries & Zones** : `mongos` route directement chaque requête Kanban vers le shard concerné. Grâce au Zone Sharding, Agence Web Créative -> `rs-shard1` et TechNova Solutions -> `rs-shard2`.
 
 ### 2. Démonstration du Basculement Automatique (Failover)
-Pour tester l'élection automatique d'un nouveau Primary sans interruption de service :
+Pour tester l'élection automatique d'un nouveau Primary et mesurer la fenêtre de reprise :
 ```bash
 # 1. Couper le Primary actuel de Shard 1
 docker stop luke_shard1a
 
 # 2. Observer le tableau Kanban dans le navigateur :
-# L'application reste 100% active et continue à répondre en 200 OK.
+# Une élection peut provoquer une courte interruption des écritures; mesurer les réponses avec le script system_tests.py.
 # shard1b est élu nouveau Primary en ~10 secondes (ou moins selon electionTimeoutMillis).
-# La directive retryWrites=true de MONGO_URI rejoue automatiquement les écritures.
+# `retryWrites=true` peut retenter certaines écritures MongoDB; le résultat HTTP doit être mesuré.
 
 # 3. Rallumer le nœud rétabli
 docker start luke_shard1a
@@ -313,7 +313,8 @@ Les spécifications détaillées et les rapports d'expérimentation de la Partie
 * **[Analyse des Résultats de Tests (Partie II)](docs/Analyse_Resultats_Tests.md)** :
   * **Test 1 - Réplication & Redondance** : Validation de la présence des 3 copies par Replica Set (`rs.status()`, lecture répliquée sur secondaire avec lag < 15 ms).
   * **Test 2 - Sharding & Répartition Chunks** : Constat de la répartition 100 % effective des données (Agence Web sur Shard 1, TechNova sur Shard 2) et suppression du Scatter-Gather.
-  * **Test 3 - Tolérance aux Pannes & Failover** : Arrêt brutal du Primary `luke_shard1a`, élection automatique de `luke_shard1b` et continuité de service sans erreur HTTP 500 (`retryWrites=true`).
+  * **Test 3 - Tolérance aux Pannes & Failover** : Arrêt brutal du Primary `luke_shard1a`, élection automatique et fenêtre de reprise observée; les erreurs HTTP sont à re-mesurer.
+  * Tests reproductibles de disponibilité et de charge : `python tests/system_tests.py --help`.
 
 ---
 

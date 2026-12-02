@@ -15,6 +15,7 @@ ENV/
 .pytest_cache/
 .coverage
 htmlcov/
+artifacts/
 
 # OS
 .DS_Store

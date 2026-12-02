@@ -1,5 +1,10 @@
 #!/bin/bash
-set -e
+set -Eeuo pipefail
+
+# All MongoDB processes are started by Compose before this one-shot service.
+# Readiness checks below wait for the replica-set elections, not just open ports.
+MAX_ATTEMPTS=90
+RETRY_DELAY=2
 
 echo "=============================================================================="
 echo "      LUKE SAAS - ORCHESTRATION ET INITIALISATION AUTOMATISÉE PARTIE II      "
@@ -10,11 +15,37 @@ wait_for_mongo() {
     local port=$2
     local label=$3
     echo -n "En attente du nœud $label ($host:$port)... "
-    until mongosh --host "$host" --port "$port" --eval "db.adminCommand('ping')" --quiet > /dev/null 2>&1; do
-        sleep 2
+    for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+        if mongosh --host "$host" --port "$port" --eval "db.adminCommand('ping')" --quiet > /dev/null 2>&1; then
+            echo " [EN LIGNE]"
+            return 0
+        fi
+        sleep "$RETRY_DELAY"
         echo -n "."
     done
-    echo " [EN LIGNE]"
+    echo " [ÉCHEC] Le nœud $label n'a pas répondu après $((MAX_ATTEMPTS * RETRY_DELAY)) secondes." >&2
+    return 1
+}
+
+wait_for_primary() {
+    local host=$1
+    local port=$2
+    local label=$3
+    echo -n "En attente du Primary de $label ($host:$port)... "
+    for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+        # A successful ping only proves that mongod is reachable. The hello
+        # response must confirm that this replica-set member is writable.
+        if mongosh --host "$host" --port "$port" --quiet --eval \
+            'if (!db.adminCommand("hello").isWritablePrimary) { throw new Error("Primary pas encore élu"); }' \
+            > /dev/null 2>&1; then
+            echo " [PRIMARY ÉLU]"
+            return 0
+        fi
+        sleep "$RETRY_DELAY"
+        echo -n "."
+    done
+    echo " [ÉCHEC] Aucun Primary élu pour $label après $((MAX_ATTEMPTS * RETRY_DELAY)) secondes." >&2
+    return 1
 }
 
 # 1. Attente de la disponibilité de tous les nœuds de données
@@ -50,6 +81,7 @@ try {
     console.log("rs-config initialisé :", JSON.stringify(res));
 }
 '
+wait_for_primary configsvr1 27017 "rs-config"
 
 # 3. Initialisation du Replica Set Shard 1
 echo "--- [3/6] Initialisation du Replica Set Shard 1 (rs-shard1) ---"
@@ -69,6 +101,7 @@ try {
     console.log("rs-shard1 initialisé :", JSON.stringify(res));
 }
 '
+wait_for_primary shard1a 27017 "rs-shard1"
 
 # 4. Initialisation du Replica Set Shard 2
 echo "--- [4/6] Initialisation du Replica Set Shard 2 (rs-shard2) ---"
@@ -88,10 +121,10 @@ try {
     console.log("rs-shard2 initialisé :", JSON.stringify(res));
 }
 '
+wait_for_primary shard2a 27017 "rs-shard2"
 
-# 5. Attente de la transition en Primary sur les Replica Sets
-echo "--- [5/6] Stabilisation des élections des Replica Sets ---"
-sleep 5
+# 5. Les trois Replica Sets ont maintenant confirmé leur Primary.
+echo "--- [5/6] Élections des Replica Sets confirmées ---"
 
 # 6. Attente et configuration de mongos
 echo "--- [6/6] Configuration du Sharding et du routeur mongos ---"

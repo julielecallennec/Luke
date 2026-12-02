@@ -1,108 +1,163 @@
-// ==============================================================================
-// Script d'initialisation du Sharding MongoDB & Répartition Multi-Tenant (Partie II)
-// Exécuté sur le routeur mongos (luke_mongos)
-// ==============================================================================
+// Idempotently configure the Luke sharded cluster through mongos.
+// Any unexpected error is allowed to terminate mongosh with a non-zero status,
+// so cluster-init cannot report success after a partially applied setup.
 
-console.log("--> [1/5] Déclaration et rattachement des Shards (Replica Sets)...");
+const configDb = db.getSiblingDB("config");
+const lukeDb = db.getSiblingDB("luke_db");
 
-try {
-    const res1 = sh.addShard("rs-shard1/shard1a:27017,shard1b:27017,shard1c:27017");
-    console.log("✓ Shard 1 (rs-shard1) rattaché :", JSON.stringify(res1));
-} catch (e) {
-    console.log("ℹ Shard 1 déjà configuré ou note :", e.message);
+function ensureShard(shardName, connectionString) {
+    const known = configDb.shards.findOne({ _id: shardName });
+    if (!known) {
+        const result = sh.addShard(connectionString);
+        if (!result.ok) {
+            throw new Error(`Could not add ${shardName}: ${JSON.stringify(result)}`);
+        }
+    }
+    if (!configDb.shards.findOne({ _id: shardName })) {
+        throw new Error(`Shard ${shardName} is missing from config.shards after registration`);
+    }
+    print(`Shard ready: ${shardName}`);
 }
 
-try {
-    const res2 = sh.addShard("rs-shard2/shard2a:27017,shard2b:27017,shard2c:27017");
-    console.log("✓ Shard 2 (rs-shard2) rattaché :", JSON.stringify(res2));
-} catch (e) {
-    console.log("ℹ Shard 2 déjà configuré ou note :", e.message);
+function ensureDatabaseExists() {
+    const databaseMetadata = configDb.databases.findOne({ _id: "luke_db" });
+    if (!databaseMetadata) {
+        // Pick the Agence shard as the database primary for unsharded metadata
+        // collections. Tenant data is still routed by the collection shard keys.
+        const result = sh.enableSharding("luke_db", "rs-shard1");
+        if (!result.ok) {
+            throw new Error(`Could not create luke_db: ${JSON.stringify(result)}`);
+        }
+    }
+    const verified = configDb.databases.findOne({ _id: "luke_db" });
+    if (!verified) throw new Error("luke_db was not created in config.databases");
 }
 
-console.log("--> [2/5] Activation du sharding sur la base luke_db...");
-try {
-    const resDb = sh.enableSharding("luke_db");
-    console.log("✓ Sharding activé sur 'luke_db' :", JSON.stringify(resDb));
-} catch (e) {
-    console.log("ℹ Sharding déjà activé sur 'luke_db' ou note :", e.message);
+function sameShardKey(actual, expected) {
+    if (!actual) return false;
+    const actualKey = Object.keys(actual).map((field) => [field, actual[field]]);
+    const expectedKey = Object.keys(expected).map((field) => [field, expected[field]]);
+    return JSON.stringify(actualKey) === JSON.stringify(expectedKey);
 }
 
-const dbLuke = db.getSiblingDB("luke_db");
+function ensureShardedCollection(namespace, key, unique = false) {
+    const existing = configDb.collections.findOne({ _id: namespace });
+    if (existing) {
+        if (!sameShardKey(existing.key, key) || Boolean(existing.unique) !== unique) {
+            throw new Error(`Existing shard key for ${namespace} does not match the requested configuration`);
+        }
+        print(`Collection already sharded: ${namespace}`);
+        return;
+    }
 
-console.log("--> [3/5] Création des index de Sharding sur les collections...");
-dbLuke.companies.createIndex({ "_id": "hashed" });
-dbLuke.users.createIndex({ "company_id": 1, "email": 1 }, { unique: true });
-dbLuke.projects.createIndex({ "company_id": 1, "_id": 1 });
-dbLuke.tasks.createIndex({ "company_id": 1, "_id": 1 });
-console.log("✓ Index créés.");
+    const result = sh.shardCollection(namespace, key, unique);
+    if (!result.ok) {
+        throw new Error(`Could not shard ${namespace}: ${JSON.stringify(result)}`);
+    }
+    const verified = configDb.collections.findOne({ _id: namespace });
+    if (!verified || !sameShardKey(verified.key, key) || Boolean(verified.unique) !== unique) {
+        throw new Error(`Could not verify shard key for ${namespace}`);
+    }
+    print(`Collection sharded: ${namespace}`);
+}
 
-console.log("--> [4/5] Sharding des collections...");
-// companies: Hashed sharding pour équilibrer aléatoirement les organisations sur tous les shards
-try {
-    sh.shardCollection("luke_db.companies", { "_id": "hashed" });
-    console.log("✓ Collection companies shardée ({ _id: 'hashed' }).");
-} catch (e) { console.log("ℹ companies :", e.message); }
+function ensureShardZone(shardName, zoneName) {
+    const shard = configDb.shards.findOne({ _id: shardName });
+    if (!shard) throw new Error(`Cannot assign zone to unknown shard ${shardName}`);
+    if (!(shard.tags || []).includes(zoneName)) {
+        sh.addShardToZone(shardName, zoneName);
+    }
+    const verified = configDb.shards.findOne({ _id: shardName, tags: zoneName });
+    if (!verified) throw new Error(`Zone ${zoneName} is not assigned to ${shardName}`);
+}
 
-// users: Ranged Shard Key { company_id: 1, email: 1 } (préfixe conforme à l'index unique)
-try {
-    sh.shardCollection("luke_db.users", { "company_id": 1, "email": 1 }, true);
-    console.log("✓ Collection users shardée ({ company_id: 1, email: 1 }, unique: true).");
-} catch (e) { console.log("ℹ users :", e.message); }
+function ensureZoneRange(namespace, min, max, zoneName) {
+    const existing = configDb.tags.findOne({ ns: namespace, min, max, tag: zoneName });
+    if (!existing) {
+        sh.updateZoneKeyRange(namespace, min, max, zoneName);
+    }
+    if (!configDb.tags.findOne({ ns: namespace, min, max, tag: zoneName })) {
+        throw new Error(`Could not verify zone range for ${namespace}`);
+    }
+}
 
-// projects: Ranged Shard Key composée { company_id: 1, _id: 1 }
-try {
-    sh.shardCollection("luke_db.projects", { "company_id": 1, "_id": 1 });
-    console.log("✓ Collection projects shardée ({ company_id: 1, _id: 1 }).");
-} catch (e) { console.log("ℹ projects :", e.message); }
+function ensureChunkOnShard(namespace, min, targetShard) {
+    const collectionMetadata = configDb.collections.findOne({ _id: namespace });
+    if (!collectionMetadata) throw new Error(`Missing collection metadata for ${namespace}`);
 
-// tasks: Ranged Shard Key composée { company_id: 1, _id: 1 }
-try {
-    sh.shardCollection("luke_db.tasks", { "company_id": 1, "_id": 1 });
-    console.log("✓ Collection tasks shardée ({ company_id: 1, _id: 1 }).");
-} catch (e) { console.log("ℹ tasks :", e.message); }
+    // MongoDB 7 stores chunk ownership by collection UUID (not namespace).
+    const chunkFilter = { uuid: collectionMetadata.uuid, min };
+    let chunk = configDb.chunks.findOne(chunkFilter);
+    if (!chunk) {
+        sh.splitAt(namespace, min);
+        chunk = configDb.chunks.findOne(chunkFilter);
+    }
+    if (!chunk) throw new Error(`Could not create chunk boundary for ${namespace}`);
+    if (chunk.shard !== targetShard) {
+        sh.moveChunk(namespace, min, targetShard);
+        chunk = configDb.chunks.findOne(chunkFilter);
+    }
+    if (!chunk || chunk.shard !== targetShard) {
+        throw new Error(`Chunk for ${namespace} was not placed on ${targetShard}`);
+    }
+}
 
-console.log("--> [5/5] Configuration des Zones Multi-Tenant (Zone Sharding & Pre-splitting)...");
-// Déclaration des Zones sur les shards
-try {
-    sh.addShardToZone("rs-shard1", "ZONE_AGENCE_WEB");
-    console.log("✓ Zone ZONE_AGENCE_WEB associée à rs-shard1.");
-} catch (e) { console.log("ℹ Zone 1 :", e.message); }
+print("[1/5] Registering shard replica sets...");
+ensureShard("rs-shard1", "rs-shard1/shard1a:27017,shard1b:27017,shard1c:27017");
+ensureShard("rs-shard2", "rs-shard2/shard2a:27017,shard2b:27017,shard2c:27017");
 
-try {
-    sh.addShardToZone("rs-shard2", "ZONE_TECHNOVA");
-    console.log("✓ Zone ZONE_TECHNOVA associée à rs-shard2.");
-} catch (e) { console.log("ℹ Zone 2 :", e.message); }
+print("[2/5] Ensuring luke_db exists...");
+ensureDatabaseExists();
 
-// IDs des deux entreprises de démonstration
-const cid1 = ObjectId("652a1b2c3d4e5f6a7b8c9d01"); // Agence Web Créative
-const cid2 = ObjectId("652a1b2c3d4e5f6a7b8c9d02"); // TechNova Solutions
+print("[3/5] Creating shard-key indexes and sharding collections...");
+lukeDb.companies.createIndex({ _id: "hashed" });
+lukeDb.users.createIndex({ company_id: 1, email: 1 }, { unique: true });
+lukeDb.projects.createIndex({ company_id: 1, _id: 1 });
+lukeDb.tasks.createIndex({ company_id: 1, _id: 1 });
 
-// Rattachement des plages de clés aux zones
-try {
-    sh.updateZoneKeyRange("luke_db.tasks", { "company_id": cid1, "_id": MinKey }, { "company_id": cid1, "_id": MaxKey }, "ZONE_AGENCE_WEB");
-    sh.updateZoneKeyRange("luke_db.tasks", { "company_id": cid2, "_id": MinKey }, { "company_id": cid2, "_id": MaxKey }, "ZONE_TECHNOVA");
+ensureShardedCollection("luke_db.companies", { _id: "hashed" });
+ensureShardedCollection("luke_db.users", { company_id: 1, email: 1 }, true);
+ensureShardedCollection("luke_db.projects", { company_id: 1, _id: 1 });
+ensureShardedCollection("luke_db.tasks", { company_id: 1, _id: 1 });
 
-    sh.updateZoneKeyRange("luke_db.projects", { "company_id": cid1, "_id": MinKey }, { "company_id": cid1, "_id": MaxKey }, "ZONE_AGENCE_WEB");
-    sh.updateZoneKeyRange("luke_db.projects", { "company_id": cid2, "_id": MinKey }, { "company_id": cid2, "_id": MaxKey }, "ZONE_TECHNOVA");
+print("[4/5] Configuring tenant zones and key ranges...");
+ensureShardZone("rs-shard1", "ZONE_AGENCE_WEB");
+ensureShardZone("rs-shard2", "ZONE_TECHNOVA");
 
-    sh.updateZoneKeyRange("luke_db.users", { "company_id": cid1, "email": MinKey }, { "company_id": cid1, "email": MaxKey }, "ZONE_AGENCE_WEB");
-    sh.updateZoneKeyRange("luke_db.users", { "company_id": cid2, "email": MinKey }, { "company_id": cid2, "email": MaxKey }, "ZONE_TECHNOVA");
-    console.log("✓ Plages de clés associées aux Zones avec succès.");
-} catch (e) { console.log("ℹ KeyRange :", e.message); }
+const agenceId = ObjectId("652a1b2c3d4e5f6a7b8c9d01");
+const technovaId = ObjectId("652a1b2c3d4e5f6a7b8c9d02");
+const zoneRanges = [
+    { namespace: "luke_db.tasks", field: "_id" },
+    { namespace: "luke_db.projects", field: "_id" },
+    { namespace: "luke_db.users", field: "email" },
+];
 
-// Pre-splitting immédiat et routage des chunks pour que la répartition soit visible immédiatement
-try {
-    sh.splitAt("luke_db.tasks", { "company_id": cid2, "_id": MinKey });
-    sh.moveChunk("luke_db.tasks", { "company_id": cid2, "_id": MinKey }, "rs-shard2");
+for (const { namespace, field } of zoneRanges) {
+    ensureZoneRange(
+        namespace,
+        { company_id: agenceId, [field]: MinKey },
+        { company_id: agenceId, [field]: MaxKey },
+        "ZONE_AGENCE_WEB"
+    );
+    ensureZoneRange(
+        namespace,
+        { company_id: technovaId, [field]: MinKey },
+        { company_id: technovaId, [field]: MaxKey },
+        "ZONE_TECHNOVA"
+    );
+}
 
-    sh.splitAt("luke_db.projects", { "company_id": cid2, "_id": MinKey });
-    sh.moveChunk("luke_db.projects", { "company_id": cid2, "_id": MinKey }, "rs-shard2");
+print("[5/5] Ensuring initial tenant chunks are on their assigned shards...");
+for (const { namespace, field } of zoneRanges) {
+    ensureChunkOnShard(namespace, { company_id: technovaId, [field]: MinKey }, "rs-shard2");
+}
 
-    sh.splitAt("luke_db.users", { "company_id": cid2, "email": MinKey });
-    sh.moveChunk("luke_db.users", { "company_id": cid2, "email": MinKey }, "rs-shard2");
-    console.log("✓ Pre-splitting et MoveChunk exécutés (TechNova routé vers rs-shard2).");
-} catch (e) { console.log("ℹ Split/Move :", e.message); }
-
-console.log("==============================================================================");
-console.log("✓ INITIALISATION DU CLUSTER DISTRIBUÉ TERMINÉE AVEC SUCCÈS !");
-console.log("==============================================================================");
+// Final assertions make a partial initialization fail the one-shot service.
+for (const namespace of [
+    "luke_db.companies", "luke_db.users", "luke_db.projects", "luke_db.tasks",
+]) {
+    if (!configDb.collections.findOne({ _id: namespace })) {
+        throw new Error(`Final validation failed: ${namespace} is not sharded`);
+    }
+}
+print("Cluster sharding configuration verified successfully.");
